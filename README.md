@@ -1,2 +1,1 @@
-# application-ci-cd-azure
-Files for the CI/CD process for the application and database scripts.
+Configuration files define CI/CD pipelines for security scanning (DevSkim, Gitleaks, SCA), .NET builds, and S3 deployment using custom parameters.
