@@ -1,0 +1,670 @@
+parameters:
+  # Security Parameters
+  - name: runSecurityScans
+    displayName: 'Run Security Scans (SAST/SCA/Secrets)'
+    type: boolean
+    default: true
+
+  - name: failOnCriticalVulnerabilities
+    displayName: 'Fail Build on Critical Vulnerabilities'
+    type: boolean
+    default: false
+
+  # Build Parameters
+  - name: buildType
+    displayName: 'Build Type'
+    type: string
+    default: 'RTM'
+    values:
+      - 'RTM'
+      - 'RC'
+
+  - name: deploymentTarget
+    displayName: 'Target Folder in S3'
+    type: string
+    default: 'Release'
+    values:
+      - 'Development'
+      - 'Release'
+
+  - name: updateTestEnvironment
+    displayName: 'Update Test Environment after Build?'
+    type: boolean
+    default: false
+
+  - name: buildRSM
+    displayName: 'RSM (service-management)'
+    type: boolean
+    default: true
+
+  - name: buildAuthentication
+    displayName: 'Authentication (web-services)'
+    type: boolean
+    default: false
+
+  - name: buildBlobTransport
+    displayName: 'BlobTransport (win-services)'
+    type: boolean
+    default: false
+
+  - name: buildDataHub
+    displayName: 'DataHub (web-services)'
+    type: boolean
+    default: false
+
+  - name: buildDataServices
+    displayName: 'DataServices (web-services)'
+    type: boolean
+    default: false
+
+  - name: buildDeployServices
+    displayName: 'DeployServices (web-services)'
+    type: boolean
+    default: false
+
+  - name: buildEventService
+    displayName: 'EventServices (win-services)'
+    type: boolean
+    default: false
+
+  - name: buildHealthChecks
+    displayName: 'HealthChecks (web-services)'
+    type: boolean
+    default: false
+
+  - name: buildMessagingService
+    displayName: 'MessagingService (win-services)'
+    type: boolean
+    default: false
+
+  - name: buildNetwatcher
+    displayName: 'Netwatcher (win-services)'
+    type: boolean
+    default: false
+
+  - name: buildNetworkServices
+    displayName: 'NetworkServices (web-services)'
+    type: boolean
+    default: false
+
+  - name: buildNFe
+    displayName: 'NFe (web-services)'
+    type: boolean
+    default: false
+
+  - name: buildQueryProcessor
+    displayName: 'QueryProcessor (web-services)'
+    type: boolean
+    default: false
+
+trigger: none
+
+name: $(Date:yyyyMMdd)$(Rev:.r)
+
+pool:
+  name: 'Agent-01'
+  demands:
+   - Agent.Name -equals Agent-01
+
+variables:
+  - name: buildPlatform
+    value: 'Any CPU'
+  - name: buildConfiguration
+    value: 'Release'
+
+  - name: NODE_OPTIONS
+    value: '--max-old-space-size=16384'
+
+  - name: s3Bucket
+    value: 'xxxxxxxxxxxx'
+
+  - group: Windows Self-Hosted Agent Variables
+
+# ========================================
+# PIPELINE STAGES
+# ========================================
+stages:
+
+# ========================================
+# STAGE 1: Security Scanning
+# ========================================
+- stage: SecurityScanning
+  displayName: 'Security Analysis'
+  condition: eq('${{ parameters.runSecurityScans }}', 'true')
+  jobs:
+  - template: security-scanning-template.yml
+    parameters:
+      runSecurityScans: ${{ parameters.runSecurityScans }}
+      failOnCritical: ${{ parameters.failOnCriticalVulnerabilities }}
+
+# ========================================
+# STAGE 2: Build & Deploy
+# ========================================
+- stage: BuildAndDeploy
+  displayName: 'Build & Deploy'
+  dependsOn:
+    - ${{ if eq(parameters.runSecurityScans, true) }}:
+      - SecurityScanning
+  # Continue even if security scanning fails (unless failOnCritical is true)
+  condition: or(succeeded(), and(eq('${{ parameters.runSecurityScans }}', 'false'), succeeded()))
+
+  jobs:
+  - job: ValidateAWS
+    displayName: 'Validate AWS Credentials'
+    steps:
+    - task: AWSCLI@1
+      displayName: 'Check Bucket Permissions'
+      inputs:
+        awsCredentials: 'AWS-Application-Build'
+        awsCommand: 's3api'
+        awsSubCommand: 'head-bucket'
+        awsArguments: '--bucket $(s3Bucket)'
+
+  - ${{ if eq(parameters.buildRSM, true) }}:
+    - job: Build_RSM
+      displayName: 'Build RSM'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectToBuild
+          value: 'Service Management Solution\ApplicationWeb\ServiceManagement.vbproj'
+        - name: runFrontEndBuild
+          value: true
+        - name: frontEndPaths
+          value: 'Service Management Solution\ApplicationWeb'
+        - name: currentApp
+          value: 'RSM'
+        - name: s3Folder
+          value: 'service-management'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - ${{ if eq(parameters.buildAuthentication, true) }}:
+    - job: Build_Authentication
+      displayName: 'Build Authentication'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectToBuild
+          value: 'WebServices\Authentication\Authentication.vbproj'
+        - name: runFrontEndBuild
+          value: false
+        - name: frontEndPaths
+          value: ''
+        - name: currentApp
+          value: 'Authentication'
+        - name: s3Folder
+          value: 'web-services/Authentication'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - ${{ if eq(parameters.buildBlobTransport, true) }}:
+    - job: Build_BlobTransport
+      displayName: 'Build BlobTransport'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectApp
+          value: 'Tools\BlobTransport\BlobTransportApp\BlobTransportApp.vbproj'
+        - name: projectSvc
+          value: 'Tools\BlobTransport\BlobTransportSvc\BlobTransportSvc.vbproj'
+        - name: appConfigApp
+          value: 'Tools\BlobTransport\BlobTransportApp\app.config'
+        - name: appConfigSvc
+          value: 'Tools\BlobTransport\BlobTransportSvc\app.config'
+        - name: appExeName
+          value: 'BlobTransportApp.exe'
+        - name: svcExeName
+          value: 'BlobTransportSvc.exe'
+        - name: outputFolderApp
+          value: 'BlobTransportApp'
+        - name: outputFolderSvc
+          value: 'BlobTransportSvc'
+        - name: currentApp
+          value: 'BlobTransport'
+        - name: s3Folder
+          value: 'win-services/BlobTransport'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps-dual-service.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - ${{ if eq(parameters.buildDataHub, true) }}:
+    - job: Build_DataHub
+      displayName: 'Build DataHub'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectToBuild
+          value: 'DataHub\Application.DataHub.WebApi\Application.DataHub.WebApi.csproj'
+        - name: runFrontEndBuild
+          value: true
+        - name: frontEndPaths
+          value: 'DataHub\Application.DataHub.WebApi'
+        - name: currentApp
+          value: 'DataHub'
+        - name: s3Folder
+          value: 'web-services/DataHub'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - ${{ if eq(parameters.buildDataServices, true) }}:
+    - job: Build_DataServices
+      displayName: 'Build DataServices'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectToBuild
+          value: 'DataServices\Application.DataServices.WebApi\Application.DataServices.WebApi.vbproj'
+        - name: runFrontEndBuild
+          value: false
+        - name: frontEndPaths
+          value: ''
+        - name: currentApp
+          value: 'DataServices'
+        - name: s3Folder
+          value: 'web-services/DataServices'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - ${{ if eq(parameters.buildDeployServices, true) }}:
+    - job: Build_DeployServices
+      displayName: 'Build DeployServices'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectToBuild
+          value: 'Deploy\Application.Deploy.Services\Application.Deploy.Services.vbproj'
+        - name: runFrontEndBuild
+          value: false
+        - name: frontEndPaths
+          value: ''
+        - name: currentApp
+          value: 'DeployServices'
+        - name: s3Folder
+          value: 'web-services/DeployServices'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - ${{ if eq(parameters.buildEventService, true) }}:
+    - job: Build_EventService
+      displayName: 'Build EventService'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectApp
+          value: 'Monitor\EventServicesApp\EventServicesApp.vbproj'
+        - name: projectSvc
+          value: 'Monitor\EventServicesSvc\EventServicesSvc.vbproj'
+        - name: appConfigApp
+          value: 'Monitor\EventServicesApp\app.config'
+        - name: appConfigSvc
+          value: 'Monitor\EventServicesSvc\app.config'
+        - name: appExeName
+          value: 'EventServicesApp.exe'
+        - name: svcExeName
+          value: 'EventServicesSvc.exe'
+        - name: outputFolderApp
+          value: 'Monitor\EventServicesApp'
+        - name: outputFolderSvc
+          value: 'Monitor\EventServicesSvc'
+        - name: currentApp
+          value: 'EventService'
+        - name: s3Folder
+          value: 'win-services/EventServices'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps-dual-service.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - ${{ if eq(parameters.buildHealthChecks, true) }}:
+    - job: Build_HealthChecks
+      displayName: 'Build HealthChecks'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectToBuild
+          value: 'Diagnostics\Application.Diagnostics.HealthChecks\Application.Diagnostics.HealthChecks.vbproj'
+        - name: runFrontEndBuild
+          value: false
+        - name: frontEndPaths
+          value: ''
+        - name: currentApp
+          value: 'HealthChecks'
+        - name: s3Folder
+          value: 'web-services/HealthChecks'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - ${{ if eq(parameters.buildMessagingService, true) }}:
+    - job: Build_MessagingService
+      displayName: 'Build MessagingService'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectToBuild
+          value: 'WinServices\MessagingService\MessagingService.vbproj'
+        - name: appConfigPath
+          value: 'WinServices\MessagingService\app.config'
+        - name: exeName
+          value: 'MessagingService.exe'
+        - name: currentApp
+          value: 'MessagingService'
+        - name: s3Folder
+          value: 'win-services/MessagingService'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps-winservice.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - ${{ if eq(parameters.buildNetwatcher, true) }}:
+    - job: Build_Netwatcher
+      displayName: 'Build Netwatcher'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectApp
+          value: 'Windows Services\Netwatcher\NetwatcherApp\NetwatcherApp.vbproj'
+        - name: projectSvc
+          value: 'Windows Services\Netwatcher\NetwatcherSvc\NetwatcherSvc.vbproj'
+        - name: appConfigApp
+          value: 'Windows Services\Netwatcher\NetwatcherApp\app.config'
+        - name: appConfigSvc
+          value: 'Windows Services\Netwatcher\NetwatcherSvc\app.config'
+        - name: appExeName
+          value: 'NetwatcherApp.exe'
+        - name: svcExeName
+          value: 'NetwatcherSvc.exe'
+        - name: outputFolderApp
+          value: 'Windows Services\Netwatcher\NetwatcherApp'
+        - name: outputFolderSvc
+          value: 'Windows Services\Netwatcher\NetwatcherSvc'
+        - name: currentApp
+          value: 'Netwatcher'
+        - name: s3Folder
+          value: 'win-services/Netwatcher'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps-dual-service.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - ${{ if eq(parameters.buildNetworkServices, true) }}:
+    - job: Build_NetworkServices
+      displayName: 'Build NetworkServices'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectToBuild
+          value: 'WebServices\NetworkServices\NetworkServices.vbproj'
+        - name: runFrontEndBuild
+          value: false
+        - name: frontEndPaths
+          value: ''
+        - name: currentApp
+          value: 'NetworkServices'
+        - name: s3Folder
+          value: 'web-services/NetworkServices'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - ${{ if eq(parameters.buildNFe, true) }}:
+    - job: Build_NFe
+      displayName: 'Build NFe'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectToBuild
+          value: 'WebServices\NFe\NFe.vbproj'
+        - name: runFrontEndBuild
+          value: false
+        - name: frontEndPaths
+          value: ''
+        - name: currentApp
+          value: 'NFe'
+        - name: s3Folder
+          value: 'web-services/NFe'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - ${{ if eq(parameters.buildQueryProcessor, true) }}:
+    - job: Build_QueryProcessor
+      displayName: 'Build QueryProcessor'
+      dependsOn: ValidateAWS
+
+      variables:
+        - name: projectToBuild
+          value: 'WebServices\QueryProcessor\QueryProcessor\QueryProcessor.vbproj'
+        - name: runFrontEndBuild
+          value: false
+        - name: frontEndPaths
+          value: ''
+        - name: currentApp
+          value: 'QueryProcessor'
+        - name: s3Folder
+          value: 'web-services/QueryProcessor'
+        - name: includeRTMSuffix
+          value: true
+
+      steps:
+      - template: build-steps.yml
+        parameters:
+          buildType: ${{ parameters.buildType }}
+          deploymentTarget: ${{ parameters.deploymentTarget }}
+
+  - job: UpdateTestEnvironment
+    displayName: 'Update Test Environment'
+    dependsOn:
+      - ${{ if eq(parameters.buildRSM, true) }}:
+        - Build_RSM
+      - ${{ if eq(parameters.buildAuthentication, true) }}:
+        - Build_Authentication
+      - ${{ if eq(parameters.buildBlobTransport, true) }}:
+        - Build_BlobTransport
+      - ${{ if eq(parameters.buildDataHub, true) }}:
+        - Build_DataHub
+      - ${{ if eq(parameters.buildDataServices, true) }}:
+        - Build_DataServices
+      - ${{ if eq(parameters.buildDeployServices, true) }}:
+        - Build_DeployServices
+      - ${{ if eq(parameters.buildEventService, true) }}:
+        - Build_EventService
+      - ${{ if eq(parameters.buildHealthChecks, true) }}:
+        - Build_HealthChecks
+      - ${{ if eq(parameters.buildMessagingService, true) }}:
+        - Build_MessagingService
+      - ${{ if eq(parameters.buildNetwatcher, true) }}:
+        - Build_Netwatcher
+      - ${{ if eq(parameters.buildNetworkServices, true) }}:
+        - Build_NetworkServices
+      - ${{ if eq(parameters.buildNFe, true) }}:
+        - Build_NFe
+      - ${{ if eq(parameters.buildQueryProcessor, true) }}:
+        - Build_QueryProcessor
+
+    condition: and(succeeded(), eq('${{ parameters.updateTestEnvironment }}', 'true'))
+
+    steps:
+    - task: PowerShell@2
+      displayName: 'List files in D:\Installation\Files'
+      inputs:
+        targetType: 'inline'
+        script: |
+          function Write-BuildLog {
+              param($Level, $Message)
+              $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+              Write-Host "[$timestamp] [$Level] $Message"
+          }
+
+          $installationPath = "D:\Installation\Files"
+
+          Write-BuildLog "INFO" "========================================="
+          Write-BuildLog "INFO" "Files ready for installation:"
+          Write-BuildLog "INFO" "========================================="
+
+          if (Test-Path $installationPath) {
+            Get-ChildItem -Path $installationPath -Filter "*.zip" | Sort-Object Name | ForEach-Object {
+              $sizeMB = [math]::Round($_.Length / 1MB, 2)
+              $lastWrite = $_.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss")
+              Write-BuildLog "INFO" "  $($_.Name) ($sizeMB MB) - $lastWrite"
+            }
+          } else {
+            Write-BuildLog "ERROR" "Folder not found: $installationPath"
+            exit 1
+          }
+
+          Write-BuildLog "INFO" "========================================="
+
+    - task: PowerShell@2
+      displayName: 'Run Update Script'
+      inputs:
+        targetType: 'inline'
+        script: |
+          function Write-BuildLog {
+              param($Level, $Message)
+              $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+              Write-Host "[$timestamp] [$Level] $Message"
+          }
+
+          $updateScript = "D:\Installation\Scripts\AUT_REQ_UPDATE_APP.ps1"
+
+          Write-BuildLog "INFO" "========================================="
+          Write-BuildLog "INFO" "TEST ENVIRONMENT UPDATE"
+          Write-BuildLog "INFO" "========================================="
+
+          if (!(Test-Path $updateScript)) {
+            Write-BuildLog "ERROR" "Update script not found: $updateScript"
+            exit 1
+          }
+
+          Write-BuildLog "INFO" "Running script: $updateScript"
+          Write-BuildLog "INFO" "Please wait, applications will be reinstalled..."
+
+          try {
+            & $updateScript
+
+            if ($LASTEXITCODE -eq 0 -or $null -eq $LASTEXITCODE) {
+              Write-BuildLog "INFO" "✓ Update completed successfully!"
+            } else {
+              Write-BuildLog "ERROR" "Script returned error code: $LASTEXITCODE"
+              exit $LASTEXITCODE
+            }
+          } catch {
+            Write-BuildLog "ERROR" "Error running script: $($_.Exception.Message)"
+            exit 1
+          }
+
+          Write-BuildLog "INFO" "========================================="
+          Write-BuildLog "INFO" "Test environment updated!"
+          Write-BuildLog "INFO" "========================================="
+
+  - job: NotifyResults
+    displayName: 'Final Pipeline Summary'
+    dependsOn:
+      - ValidateAWS
+      - ${{ if eq(parameters.buildRSM, true) }}:
+        - Build_RSM
+      - ${{ if eq(parameters.buildAuthentication, true) }}:
+        - Build_Authentication
+      - ${{ if eq(parameters.buildBlobTransport, true) }}:
+        - Build_BlobTransport
+      - ${{ if eq(parameters.buildDataHub, true) }}:
+        - Build_DataHub
+      - ${{ if eq(parameters.buildDataServices, true) }}:
+        - Build_DataServices
+      - ${{ if eq(parameters.buildDeployServices, true) }}:
+        - Build_DeployServices
+      - ${{ if eq(parameters.buildEventService, true) }}:
+        - Build_EventService
+      - ${{ if eq(parameters.buildHealthChecks, true) }}:
+        - Build_HealthChecks
+      - ${{ if eq(parameters.buildMessagingService, true) }}:
+        - Build_MessagingService
+      - ${{ if eq(parameters.buildNetwatcher, true) }}:
+        - Build_Netwatcher
+      - ${{ if eq(parameters.buildNetworkServices, true) }}:
+        - Build_NetworkServices
+      - ${{ if eq(parameters.buildNFe, true) }}:
+        - Build_NFe
+      - ${{ if eq(parameters.buildQueryProcessor, true) }}:
+        - Build_QueryProcessor
+      - UpdateTestEnvironment
+
+    condition: always()
+    steps:
+    - script: |
+        echo "========================================="
+        echo "PIPELINE SUMMARY"
+        echo "========================================="
+        echo "Build Number: $(Build.BuildNumber)"
+        echo "Build Type: ${{ parameters.buildType }}"
+        echo "Deployment Target: ${{ parameters.deploymentTarget }}"
+        echo "Security Scans: ${{ parameters.runSecurityScans }}"
+        echo "S3 Bucket: $(s3Bucket)"
+        echo "========================================="
+        echo "Pipeline finished!"
+        echo "========================================="
+      displayName: 'Show Summary'

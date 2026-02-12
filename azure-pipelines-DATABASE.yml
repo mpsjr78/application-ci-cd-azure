@@ -1,0 +1,480 @@
+# ==============================================================================
+# Azure DevOps Pipeline - Application Package Build
+# ==============================================================================
+#
+# MANUAL execution pipeline with configurable parameters.
+# Allows selecting build type, components, and target destination at run time.
+#
+# ==============================================================================
+
+name: $(BuildDefinitionName)_$(Date:yyyyMMdd)$(Rev:.r)
+
+# Pipeline runs manually only
+trigger: none
+pr: none
+
+# ==============================================================================
+# RUNTIME PARAMETERS
+# ==============================================================================
+parameters:
+  # Build Type
+  - name: buildType
+    displayName: 'Build Type'
+    type: string
+    default: 'Development'
+    values:
+      - Development
+      - Release
+  
+  # Components to build
+  - name: buildDatabase
+    displayName: 'Build SQL Scripts (Database)'
+    type: boolean
+    default: true
+  
+  - name: buildQueries
+    displayName: 'Build Queries/Reports'
+    type: boolean
+    default: true
+  
+  - name: buildApplication
+    displayName: 'Build VB6 Executables (Client-Server)'
+    type: boolean
+    default: true
+  
+  # S3 destination
+  - name: uploadToS3
+    displayName: 'Upload to S3 (AWS)'
+    type: boolean
+    default: true
+  
+  # Publish to internal network share
+  - name: publishToNetwork
+    displayName: 'Publish to Internal Network Share'
+    type: boolean
+    default: false
+  
+  # Create release tag
+  - name: createReleaseTag
+    displayName: 'Create Git Release Tag'
+    type: boolean
+    default: false
+
+# ==============================================================================
+# VARIABLES
+# ==============================================================================
+variables:
+  # System version (read from publish.xml during the build)
+  system.debug: false
+  
+  # Build Type comes from parameters
+  buildType: ${{ parameters.buildType }}
+  
+  # AWS S3 Configuration
+  awsRegion: 'us-east-1'
+  s3BucketName: 'xxxxxxxxxxx'
+  
+  # Paths
+  artifactName: 'database-packages'
+  scriptsPath: '$(Build.SourcesDirectory)/scripts/Powershell/Publish'
+  publishXmlPath: '$(Build.SourcesDirectory)/database/Main/publish.xml'
+  
+  # Feature flags from parameters
+  enableVB6Build: ${{ parameters.buildApplication }}
+  publishToS3: ${{ parameters.uploadToS3 }}
+  publishToNetwork: ${{ parameters.publishToNetwork }}
+
+# Agent pool (self-hosted Windows with VB6)
+pool:
+  name: 'Agent-01'
+  demands:
+   - Agent.Name -equals Agent-01
+
+stages:
+  # ===========================================================================
+  # STAGE: BUILD
+  # ===========================================================================
+  - stage: Build
+    displayName: 'Build Packages'
+    jobs:
+      # -----------------------------------------------------------------------
+      # JOB: Environment Preparation
+      # -----------------------------------------------------------------------
+      - job: PrepareEnvironment
+        displayName: 'Prepare Build Environment'
+        steps:
+          - checkout: self
+            clean: true
+            fetchDepth: 1
+          
+          - powershell: |
+              Write-Host "##[section]Environment Information"
+              Write-Host "Build ID: $(Build.BuildId)"
+              Write-Host "Build Number: $(Build.BuildNumber)"
+              Write-Host "Source Branch: $(Build.SourceBranch)"
+              Write-Host "Agent Name: $(Agent.Name)"
+              Write-Host "Agent OS: $(Agent.OS)"
+              Write-Host ""
+              Write-Host "##[section]Directories"
+              Write-Host "Source Directory: $(Build.SourcesDirectory)"
+              Write-Host "Staging Directory: $(Build.ArtifactStagingDirectory)"
+              Write-Host "Temp Directory: $env:TEMP"
+            displayName: 'Show Environment Information'
+          
+          - powershell: |
+              Write-Host "##[section]Reading version from publish.xml"
+              
+              $xmlPath = "$(publishXmlPath)"
+              if (-not (Test-Path $xmlPath)) {
+                  Write-Host "##vso[task.logissue type=error]publish.xml file not found: $xmlPath"
+                  exit 1
+              }
+              [xml]$xml = Get-Content $xmlPath
+              $publishNode = $xml.Application.publish
+              
+              $majorVersion = $publishNode.'public-version-major'
+              $minorVersion = $publishNode.'public-version-minor'
+              $revisVersion = $publishNode.'public-version-revis'
+              $buildVersion = $publishNode.'database-version-build'
+              
+              $fullVersion = "$majorVersion.$minorVersion.$revisVersion.$buildVersion"
+              $majorMinorVersion = "$majorVersion.$minorVersion"
+              $majorMinorRevisionVersion = "$majorVersion.$minorVersion.$revisVersion"
+              
+              Write-Host "Detected version: $fullVersion"
+              Write-Host "  - Major: $majorVersion"
+              Write-Host "  - Minor: $minorVersion"
+              Write-Host "  - Revision: $revisVersion"
+              Write-Host "  - Build: $buildVersion"
+              Write-Host "  - Major.Minor: $majorMinorVersion"
+              Write-Host "  - Major.Minor.Revision: $majorMinorRevisionVersion"
+              
+              # Set variables for later use
+              Write-Host "##vso[task.setvariable variable=packageVersion;isOutput=true]$fullVersion"
+              Write-Host "##vso[task.setvariable variable=packageVersionMajor;isOutput=true]$majorVersion"
+              Write-Host "##vso[task.setvariable variable=packageVersionMinor;isOutput=true]$majorMinorVersion"
+              
+              Write-Host "##[section]Version set successfully"
+            name: versionInfo
+            displayName: 'Detect Package Version'
+          
+          - powershell: |
+              Write-Host "##[section]Importing Application.PowerShell module"
+              Set-ExecutionPolicy Unrestricted -Scope CurrentUser -Force -ErrorAction SilentlyContinue
+              Import-Module "Application.PowerShell" -DisableNameChecking -Force -ErrorAction SilentlyContinue
+            displayName: 'Import Application.PowerShell Module'
+            continueOnError: false
+
+      # -----------------------------------------------------------------------
+      # JOB: Build Selected Components
+      # -----------------------------------------------------------------------
+      - job: BuildSelectedComponents
+        displayName: 'Build Selected Components'
+        dependsOn: PrepareEnvironment
+        variables:
+          packageVersion: $[ dependencies.PrepareEnvironment.outputs['versionInfo.packageVersion'] ]
+        steps:
+          - checkout: self
+            clean: true
+
+          - powershell: |
+              Write-Host "##[section]Copying legacy sources (AHD) from local server"
+              
+              $localSource = "D:\work\tfs\AHD"
+              $destination = "$(Build.SourcesDirectory)\AHD"
+              
+              Write-Host "Source: $localSource"
+              Write-Host "Destination: $destination"
+              
+              if (-not (Test-Path $localSource)) {
+                  Write-Host "##vso[task.logissue type=error]Local source folder does not exist: $localSource"
+                  exit 1
+              }
+              
+              # Recursive copy forcing overwrite if needed
+              Copy-Item -Path "$localSource" -Destination "$destination" -Recurse -Force
+              
+              Write-Host "Copy completed. Verifying structure..."
+              if (Test-Path "$destination\applications\upgrade\upgrade.vbp") {
+                  Write-Host "✓ upgrade.vbp project file found!"
+              } else {
+                  Write-Host "⚠ WARNING: upgrade.vbp was not found after the copy."
+              }
+            displayName: 'Integrate Local Sources (AHD)'
+          
+          - powershell: |
+              Write-Host "##[section]Preparing Build"
+              Write-Host "Build Type: ${{ parameters.buildType }}"
+              Write-Host "Build Database: ${{ parameters.buildDatabase }}"
+              Write-Host "Build Queries: ${{ parameters.buildQueries }}"
+              Write-Host "Build Application: ${{ parameters.buildApplication }}"
+              Write-Host "Upload to S3: ${{ parameters.uploadToS3 }}"
+              Write-Host "Publish to Network: ${{ parameters.publishToNetwork }}"
+              Write-Host "Create Release Tag: ${{ parameters.createReleaseTag }}"
+              Write-Host "Version: $(packageVersion)"
+              
+              # Build component list based on parameters
+              $components = @()
+              
+              if ('${{ parameters.buildDatabase }}' -eq 'True') {
+                  $components += 'Database'
+              }
+              
+              if ('${{ parameters.buildQueries }}' -eq 'True') {
+                  $components += 'Queries'
+              }
+              
+              if ('${{ parameters.buildApplication }}' -eq 'True') {
+                  $components += 'Application'
+              }
+              
+              if ($components.Count -eq 0) {
+                  Write-Host "##vso[task.logissue type=error]No components selected!"
+                  Write-Host "##vso[task.complete result=Failed;]Select at least one component to build."
+                  exit 1
+              }
+              
+              Write-Host "##[section]Components to build:"
+              $components | ForEach-Object { Write-Host "  - $_" }
+              
+              # Set variable for the next task
+              $componentsStr = $components -join ','
+              Write-Host "##vso[task.setvariable variable=buildComponents]$componentsStr"
+            displayName: 'Validate and Prepare Components'
+          
+          - powershell: |
+              Write-Host "##[section]Running Build"
+              Write-Host "Build Type: ${{ parameters.buildType }}"
+              Write-Host "Components: $(buildComponents)"
+              
+              # Convert component string to array
+              $componentsArray = "$(buildComponents)" -split ','
+              
+              $params = @{
+                  BuildType        = '${{ parameters.buildType }}'
+                  Components       = $componentsArray
+                  PublishXmlPath   = "$(publishXmlPath)"
+                  OutputPath       = "$(Build.ArtifactStagingDirectory)"
+                  PublishToNetwork = $${{ parameters.publishToNetwork }}
+                  SkipVB6Build     = -not $${{ parameters.buildApplication }}
+              }
+              
+              & "$(Build.SourcesDirectory)/scripts/Build-DatabasePackages.ps1" @params
+            displayName: 'Run Build'
+            timeoutInMinutes: 60
+            env:
+              Application_DIRECTORY_PUBLISH: '\\Application.local\desenv\publish'
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Artifacts'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+              ArtifactName: '$(artifactName)-${{ parameters.buildType }}'
+              publishLocation: 'Container'
+
+  # ===========================================================================
+  # STAGE: PUBLISH TO S3 (WINDOWS FIXED VERSION)
+  # ===========================================================================
+  - stage: PublishToS3
+    displayName: 'Publish to S3'
+    dependsOn: Build
+    condition: and(succeeded(), eq('${{ parameters.uploadToS3 }}', 'True'))
+    jobs:
+      - job: UploadToS3
+        displayName: 'Upload to AWS S3'
+        pool: 
+          name: 'Agent-01'  # Ensure it runs on the Windows pool
+        variables:
+          packageVersion: $[ stageDependencies.Build.PrepareEnvironment.outputs['versionInfo.packageVersion'] ]
+          packageVersionMajor: $[ stageDependencies.Build.PrepareEnvironment.outputs['versionInfo.packageVersionMajor'] ]
+          packageVersionMinor: $[ stageDependencies.Build.PrepareEnvironment.outputs['versionInfo.packageVersionMinor'] ]
+          # Temporary directories to organize files before uploading
+          stagingRoot: '$(Agent.TempDirectory)\S3Staging'
+        
+        steps:
+          - checkout: none
+          
+          - task: DownloadBuildArtifacts@1
+            displayName: 'Download Build Artifacts'
+            inputs:
+              buildType: 'current'
+              downloadType: 'specific'
+              artifactName: '$(artifactName)-${{ parameters.buildType }}'
+              downloadPath: '$(System.ArtifactsDirectory)'
+          
+          - powershell: |
+              function Get-VersionFromFileName([string]$name) {
+                  if ($name -match '_(\d+_\d+_\d+_\d+)\.zip$') { return $Matches[1] }
+                return $null
+              }
+
+              function Get-FirstVersionByPatterns([string]$dir, [string[]]$patterns) {
+                foreach ($p in $patterns) {
+                  $first = Get-ChildItem -Path $dir -Filter $p -File -ErrorAction SilentlyContinue |
+                    Select-Object -First 1
+                  if ($first) {
+                    return Get-VersionFromFileName $first.Name
+                  }
+                }
+                return $null
+              }
+              Write-Host "##[section]Reading version from publish.xml"
+              
+              $xmlPath = "$(publishXmlPath)"
+              if (-not (Test-Path $xmlPath)) {
+                  Write-Host "##vso[task.logissue type=error]publish.xml file not found: $xmlPath"
+                  exit 1
+              }
+              [xml]$xml = Get-Content $xmlPath
+              $publishNode = $xml.Application.publish
+              
+              $majorVersion = $publishNode.'public-version-major'
+              $minorVersion = $publishNode.'public-version-minor'
+              $revisVersion = $publishNode.'public-version-revis'
+              $buildVersion = $publishNode.'database-version-build'
+              
+              $fullVersion = "$majorVersion.$minorVersion.$revisVersion.$buildVersion"
+              $majorMinorVersion = "$majorVersion.$minorVersion"
+              $majorMinorRevisionVersion = "$majorVersion.$minorVersion.$revisVersion"
+
+              Write-Host "##[section]Organizing files for upload (staging)"
+              
+              # 1. Define paths
+              $sourceDir = "$(System.ArtifactsDirectory)\$(artifactName)-${{ parameters.buildType }}"
+              $stagingRoot = "$(stagingRoot)"
+              
+              # Create clean staging folders
+              $dirScripts = Join-Path $stagingRoot "scripts"
+              $dirQueries = Join-Path $stagingRoot "queries"
+              $dirApp     = Join-Path $stagingRoot "client-server"
+              
+              New-Item -Path $dirScripts -ItemType Directory -Force | Out-Null
+              New-Item -Path $dirQueries -ItemType Directory -Force | Out-Null
+              New-Item -Path $dirApp     -ItemType Directory -Force | Out-Null
+              
+              # 2. Copy files using PowerShell filtering (safer than CMD)
+              Write-Host "Filtering and copying files..."
+              
+              # --- Detect versions (before building the S3 paths) ---
+              $scriptsVersion = $null
+              $queriesVersion = $null
+              $appVersion     = $null
+
+              if ('${{ parameters.buildDatabase }}' -eq 'True') {
+                Copy-Item "$sourceDir\startup_*.zip" -Destination $dirScripts -ErrorAction SilentlyContinue
+                Copy-Item "$sourceDir\samples_*.zip" -Destination $dirScripts -ErrorAction SilentlyContinue
+                Copy-Item "$sourceDir\upgrade_*.zip" -Destination $dirScripts -ErrorAction SilentlyContinue
+                Write-Host " -> Scripts staged at: $dirScripts"
+                # Get version from the first zip found among startup/samples/upgrade
+                $scriptsVersion = Get-FirstVersionByPatterns $sourceDir @('startup_*.zip','samples_*.zip','upgrade_*.zip')
+                Write-Host "  -> scriptsVersion: $scriptsVersion"
+              }
+
+              if ('${{ parameters.buildQueries }}' -eq 'True') {
+                Copy-Item "$sourceDir\queries_*.zip" -Destination $dirQueries -ErrorAction SilentlyContinue
+                Write-Host " -> Queries staged at: $dirQueries"
+                $queriesVersion = Get-FirstVersionByPatterns $sourceDir @('queries_*.zip')
+                Write-Host "  -> queriesVersion: $queriesVersion"
+              }
+
+              if ('${{ parameters.buildApplication }}' -eq 'True') {
+                Copy-Item "$sourceDir\app_*.zip" -Destination $dirApp -ErrorAction SilentlyContinue
+                Write-Host " -> App staged at: $dirApp"
+                $appVersion = Get-FirstVersionByPatterns $sourceDir @('app_*.zip')
+                Write-Host "  -> appVersion: $appVersion"
+              }
+
+              # 3. Prepare S3 path variables for the next steps
+              $buildType = "${{ parameters.buildType }}"
+              $major = "$(packageVersionMajor)"
+              $minor = "$(packageVersionMinor)"
+              
+              $s3Scripts = "s3://$(s3BucketName)/$buildType/$majorMinorRevisionVersion/scripts/$scriptsVersion/"
+              $s3Queries = "s3://$(s3BucketName)/$buildType/$majorMinorRevisionVersion/queries/$queriesVersion/"
+              $s3App     = "s3://$(s3BucketName)/$buildType/$majorMinorRevisionVersion/client-server/$appVersion/"
+              
+              Write-Host "##vso[task.setvariable variable=s3PathScripts]$s3Scripts"
+              Write-Host "##vso[task.setvariable variable=s3PathQueries]$s3Queries"
+              Write-Host "##vso[task.setvariable variable=s3PathClientServer]$s3App"
+              
+            displayName: 'Prepare Staging Area'
+
+          # Uploads are now simple: "sync everything from this folder to S3"
+          # No wildcards (*) and no complex quoting.
+
+          - task: AWSCLI@1
+            displayName: 'Upload SQL Scripts'
+            condition: eq('${{ parameters.buildDatabase }}', 'True')
+            inputs:
+              awsCredentials: 'AWS-Application-Build'
+              regionName: 'us-east-1'
+              awsCommand: 's3'
+              awsSubCommand: 'sync'
+              awsArguments: '$(stagingRoot)\scripts $(s3PathScripts) --no-progress'
+
+          - task: AWSCLI@1
+            displayName: 'Upload Queries'
+            condition: eq('${{ parameters.buildQueries }}', 'True')
+            inputs:
+              awsCredentials: 'AWS-Application-Build'
+              regionName: 'us-east-1'
+              awsCommand: 's3'
+              awsSubCommand: 'sync'
+              awsArguments: '$(stagingRoot)\queries $(s3PathQueries) --no-progress'
+
+          - task: AWSCLI@1
+            displayName: 'Upload Client-Server'
+            condition: eq('${{ parameters.buildApplication }}', 'True')
+            inputs:
+              awsCredentials: 'AWS-Application-Build'
+              regionName: 'us-east-1'
+              awsCommand: 's3'
+              awsSubCommand: 'sync'
+              awsArguments: '$(stagingRoot)\client-server $(s3PathClientServer) --no-progress'
+
+          - powershell: |
+              Write-Host "##[section]Upload Completed Successfully!"
+              Write-Host "Reference links:"
+              Write-Host "Scripts: $(s3PathScripts)"
+              Write-Host "Queries: $(s3PathQueries)"
+              Write-Host "App:     $(s3PathClientServer)"
+            displayName: 'Final Report'
+
+  # ===========================================================================
+  # STAGE: CREATE RELEASE TAG
+  # ===========================================================================
+  - stage: CreateReleaseTag
+    displayName: 'Create Release Tag'
+    dependsOn: 
+      - Build
+      - PublishToS3
+    condition: and(succeeded(), eq('${{ parameters.createReleaseTag }}', 'True'))
+    jobs:
+      - job: TagRelease
+        displayName: 'Create Git Tag'
+        variables:
+          packageVersion: $[ stageDependencies.Build.PrepareEnvironment.outputs['versionInfo.packageVersion'] ]
+        steps:
+          - checkout: self
+            persistCredentials: true
+          
+          - powershell: |
+              Write-Host "##[section]Creating release tag"
+              
+              $version = "$(packageVersion)"
+              $buildType = "${{ parameters.buildType }}"
+              $tagName = "v$version-$buildType"
+              
+              Write-Host "Tag: $tagName"
+              Write-Host "Build Type: $buildType"
+              Write-Host "Commit: $(Build.SourceVersion)"
+              
+              git config user.email "build@Application.com"
+              git config user.name "Azure DevOps Build"
+              
+              git tag -a $tagName -m "Release version $version ($buildType) - Build $(Build.BuildNumber)"
+              git push origin $tagName
+              
+              Write-Host "✓ Tag $tagName created and pushed successfully"
+            displayName: 'Create and Push Tag'
+            condition: succeeded()

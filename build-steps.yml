@@ -1,0 +1,368 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/microsoft/azure-pipelines-vscode/master/service-schema.json
+
+parameters:
+  - name: buildType
+    type: string
+  - name: deploymentTarget
+    type: string
+
+steps:
+- powershell: |
+    echo ">>> DEBUG INFO <<<"
+    echo "App: $(currentApp)"
+    echo "Project: $(projectToBuild)"
+    echo "Run Front-end: $(runFrontEndBuild)"
+    echo "Build Type: ${{ parameters.buildType }}"
+    echo "S3 Folder: $(s3Folder)"
+    echo "Include RTM Suffix: $(includeRTMSuffix)"
+  displayName: 'Debug Variables'
+
+- task: NuGetToolInstaller@1
+
+- task: NuGetCommand@2
+  displayName: 'Restore NuGet Packages (Default)'
+  inputs:
+    restoreSolution: 'Service Management Solution\Main.sln'
+    feedsToUse: 'config'
+    nugetConfigPath: 'nuget.config'
+    verbosityRestore: 'Normal'
+
+- task: NodeTool@0
+  condition: eq(variables.runFrontEndBuild, 'true')
+  inputs:
+    versionSpec: '20.x'
+  displayName: 'Install Node.js'
+
+- powershell: |
+    Write-Host "Switching to folder: $(frontEndPaths)"
+    Set-Location "$(frontEndPaths)"
+    npm install
+    if ($LASTEXITCODE -ne 0) { Write-Error "NPM install failed"; exit 1 }
+  displayName: 'NPM Install (Front-end)'
+  condition: eq(variables.runFrontEndBuild, 'true')
+
+- powershell: |
+    Write-Host "Switching to folder: $(frontEndPaths)"
+    Set-Location "$(frontEndPaths)"
+    npm run build
+    if ($LASTEXITCODE -ne 0) { Write-Error "NPM build failed"; exit 1 }
+  displayName: 'Build Front-end (Vite)'
+  condition: eq(variables.runFrontEndBuild, 'true')
+
+- task: VSBuild@1
+  displayName: 'Build .NET ($(projectToBuild))'
+  inputs:
+    solution: '$(projectToBuild)'
+    msbuildArgs: >
+      /p:DeployOnBuild=true
+      /p:WebPublishMethod=Package
+      /p:PackageAsSingleFile=true
+      /p:SkipInvalidConfigurations=true
+      /p:PackageLocation="$(build.artifactStagingDirectory)"
+      /p:RegisterForComInterop=false
+      /p:RunNpmBuild=false
+    platform: '$(buildPlatform)'
+    configuration: '$(buildConfiguration)'
+
+- task: PowerShell@2
+  displayName: 'Repackage ZIP and Prepare S3 Upload'
+  inputs:
+    targetType: 'inline'
+    script: |
+      # Structured logging helper
+      function Write-BuildLog {
+          param($Level, $Message)
+          $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+          Write-Host "[$timestamp] [$Level] $Message"
+      }
+
+      $app = "$(currentApp)"
+      $buildType = "${{ parameters.buildType }}"
+      $s3Folder = "$(s3Folder)"
+      $includeRTM = "$(includeRTMSuffix)" -eq "true"
+      
+      Write-BuildLog "INFO" "Starting processing for $app"
+      
+      # Map which DLL/EXE to look for inside the ZIP for each application
+      $dllName = @{
+        'RSM' = 'ApplicationWeb.dll'
+        'Authentication' = 'Authentication.dll'
+        'DataHub' = 'Application.DataHub.dll'
+        'DataServices' = 'DataServices.dll'
+        'DeployServices' = 'Application.Deploy.Services.dll'
+        'HealthChecks' = 'Application.Diagnostics.HealthChecks.dll'
+        'NetworkServices' = 'NetworkServices.dll'
+        'NFe' = 'NFe.dll'
+        'QueryProcessor' = 'Application.QueryProcessor.dll'
+      }
+      
+      # Map web.config/app.config source locations per application
+      $webConfigPath = @{
+        'RSM' = 'D:\Installation\configs\RSM\web.config'
+        'Authentication' = 'D:\Installation\configs\Authentication\web.config'
+        'DataHub' = 'D:\Installation\configs\DataHub\web.config'
+        'DataServices' = 'D:\Installation\configs\DataServices\web.config'
+        'DeployServices' = 'D:\Installation\configs\DeployServices\web.config'
+        'HealthChecks' = 'D:\Installation\configs\HealthChecks\web.config'
+        'NetworkServices' = 'D:\Installation\configs\NetworkServices\web.config'
+        'NFe' = 'D:\Installation\configs\NFe\web.config'
+        'QueryProcessor' = 'D:\Installation\configs\QueryProcessor\web.config'
+      }
+      
+      # Find the generated ZIP
+      $zipFile = Get-ChildItem -Path "$(build.artifactStagingDirectory)" -Filter "*.zip" | Select-Object -First 1
+      
+      if ($zipFile) {
+        Write-BuildLog "INFO" "ZIP found: $($zipFile.Name)"
+        
+        # Create temp folder for extraction
+        $tempExtract = Join-Path $env:TEMP "ExtractZip_$(Get-Random)"
+        New-Item -ItemType Directory -Path $tempExtract -Force | Out-Null
+        
+        # Create temp folder for the new structure
+        $tempNewStructure = Join-Path $env:TEMP "NewStructure_$(Get-Random)"
+        New-Item -ItemType Directory -Path $tempNewStructure -Force | Out-Null
+        
+        try {
+          # Extract original ZIP
+          Write-BuildLog "INFO" "Extracting ZIP to: $tempExtract"
+          Expand-Archive -Path $zipFile.FullName -DestinationPath $tempExtract -Force
+          
+          # Find the target DLL to read version info
+          $targetDll = $dllName[$app]
+          Write-BuildLog "INFO" "Searching for: $targetDll"
+          
+          $dllFile = Get-ChildItem -Path $tempExtract -Filter $targetDll -Recurse |
+                     Where-Object { $_.FullName -like "*\bin\*" } |
+                     Select-Object -First 1
+          
+          if ($dllFile) {
+            Write-BuildLog "INFO" "DLL found: $($dllFile.FullName)"
+            
+            # Read DLL version
+            $version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($dllFile.FullName).FileVersion
+            Write-BuildLog "INFO" "Detected version: $version"
+            
+            # Major Version (first 3 numbers) and Minor Version (full version)
+            $versionParts = $version.Split('.')
+            if ($versionParts.Length -ge 3) {
+              $majorVersion = "$($versionParts[0]).$($versionParts[1]).$($versionParts[2])"
+            } else {
+              $majorVersion = $version
+            }
+            $minorVersion = $version
+            
+            Write-BuildLog "INFO" "Major Version: $majorVersion"
+            Write-BuildLog "INFO" "Full Version:  $minorVersion"
+            
+            # File name version formatting
+            if ($app -eq 'RSM') {
+              $versionFormatted = $minorVersion
+            } else {
+              $versionFormatted = $minorVersion -replace '\.', '_'
+            }
+            
+            # Locate PackageTmp (where built output lives)
+            $packageTmpFolder = Get-ChildItem -Path $tempExtract -Directory -Recurse |
+                                Where-Object { $_.Name -eq 'PackageTmp' } |
+                                Select-Object -First 1
+            
+            if ($packageTmpFolder) {
+              Write-BuildLog "INFO" "PackageTmp folder found: $($packageTmpFolder.FullName)"
+              
+              # Create application/config structure
+              $applicationFolder = Join-Path $tempNewStructure "application"
+              $configFolder = Join-Path $tempNewStructure "config"
+              New-Item -ItemType Directory -Path $applicationFolder -Force | Out-Null
+              New-Item -ItemType Directory -Path $configFolder -Force | Out-Null
+              
+              # Copy PackageTmp into application/
+              Write-BuildLog "INFO" "Copying built output to application/"
+              Get-ChildItem -Path $packageTmpFolder.FullName -Recurse |
+                Copy-Item -Destination {
+                  $dest = Join-Path $applicationFolder $_.FullName.Substring($packageTmpFolder.FullName.Length)
+                  if ($_.PSIsContainer) {
+                    New-Item -ItemType Directory -Path $dest -Force | Out-Null
+                  }
+                  $dest
+                } -Force
+              
+              # Copy web.config/app.config from source into config/
+              $sourceConfigPath = $webConfigPath[$app]
+
+              $sourceConfigDir = if (Test-Path $sourceConfigPath -PathType Leaf) {
+                Split-Path -Path $sourceConfigPath -Parent
+              } else {
+                $sourceConfigPath
+              }
+
+              $sourceWeb = Join-Path $sourceConfigDir "web.config"
+              $sourceApp = Join-Path $sourceConfigDir "app.config"
+
+              if (Test-Path $sourceWeb) {
+                Write-BuildLog "INFO" "Copying web.config from: $sourceWeb"
+                Copy-Item -Path $sourceWeb -Destination (Join-Path $configFolder "web.config") -Force
+              }
+              elseif (Test-Path $sourceApp) {
+                Write-BuildLog "INFO" "Copying app.config from: $sourceApp"
+                Copy-Item -Path $sourceApp -Destination (Join-Path $configFolder "app.config") -Force
+              }
+              else {
+                Write-BuildLog "WARN" "No web.config/app.config found under: $sourceConfigDir"
+              }
+              
+              # Build output ZIP file name
+              if ($includeRTM) {
+                $fileName = "$($app)_$($versionFormatted)_$($buildType).zip"
+              } else {
+                $fileName = "$($app)_$($versionFormatted).zip"
+              }
+              
+              # RSM uses a different naming convention
+              if ($app -eq 'RSM') {
+                if ($includeRTM) {
+                  $fileName = "RSM_V$($versionFormatted)_$($buildType).zip"
+                } else {
+                  $fileName = "RSM_V$($versionFormatted).zip"
+                }
+              }
+              
+              $newZipPath = Join-Path "$(build.artifactStagingDirectory)" $fileName
+              
+              Write-BuildLog "INFO" "Creating new ZIP: $fileName"
+              
+              # Remove old ZIP
+              Remove-Item -Path $zipFile.FullName -Force
+              
+              # Create new ZIP
+              Compress-Archive -Path "$tempNewStructure\*" -DestinationPath $newZipPath -Force
+              
+              # File metrics
+              $zipInfo = Get-Item $newZipPath
+              $zipSizeMB = [math]::Round($zipInfo.Length / 1MB, 2)
+              
+              Write-BuildLog "INFO" "✓ ZIP created successfully"
+              Write-BuildLog "INFO" "File size: $zipSizeMB MB"
+              
+              # Build S3 path
+              $targetFolder = "${{ parameters.deploymentTarget }}"
+              $s3Path = "$targetFolder/$majorVersion/$s3Folder"
+              Write-BuildLog "INFO" "S3 path: s3://$(s3Bucket)/$s3Path"
+              
+              # Persist variables for next step
+              Write-Host "##vso[task.setvariable variable=finalZipPath]$newZipPath"
+              Write-Host "##vso[task.setvariable variable=s3UploadPath]$s3Path"
+              Write-Host "##vso[task.setvariable variable=majorVersion]$majorVersion"
+              Write-Host "##vso[task.setvariable variable=fileName]$fileName"
+              Write-Host "##vso[task.setvariable variable=zipSizeMB]$zipSizeMB"
+
+              # Copy to local installation folder
+              $installationPath = "D:\Installation\Files"
+              
+              Write-BuildLog "INFO" "Copying to local installation folder..."
+              
+              if (!(Test-Path $installationPath)) {
+                New-Item -ItemType Directory -Path $installationPath -Force | Out-Null
+                Write-BuildLog "INFO" "Folder created: $installationPath"
+              }
+              
+              # Naming pattern to remove old files
+              if ($app -eq 'RSM') {
+                $oldPattern = "RSM_V*_*.zip"
+              } else {
+                $oldPattern = "$($app)_*_*.zip"
+              }
+              
+              # Remove old artifacts for this application
+              $oldFiles = Get-ChildItem -Path $installationPath -Filter $oldPattern -ErrorAction SilentlyContinue
+              if ($oldFiles) {
+                Write-BuildLog "INFO" "Removing $($oldFiles.Count) old file(s)"
+                foreach ($oldFile in $oldFiles) {
+                  Write-BuildLog "INFO" "  Removing: $($oldFile.Name)"
+                  
+                  # Remove with retry
+                  $maxRetries = 3
+                  $retryCount = 0
+                  $removed = $false
+                  
+                  while ($retryCount -lt $maxRetries -and -not $removed) {
+                    try {
+                      Remove-Item -Path $oldFile.FullName -Force -ErrorAction Stop
+                      $removed = $true
+                      Write-BuildLog "INFO" "    ✓ Removed successfully"
+                    } catch {
+                      $retryCount++
+                      if ($retryCount -lt $maxRetries) {
+                        Write-BuildLog "WARN" "    Attempt $retryCount failed, waiting 2s..."
+                        Start-Sleep -Seconds 2
+                      } else {
+                        Write-BuildLog "WARN" "    Could not remove (file in use): $($oldFile.Name)"
+                        Write-BuildLog "WARN" "    It will be replaced on the next run"
+                      }
+                    }
+                  }
+                }
+              }
+              
+              # Copy the new artifact
+              $localCopyPath = Join-Path $installationPath $fileName
+              Write-BuildLog "INFO" "Copying: $fileName"
+              
+              try {
+                Copy-Item -Path $newZipPath -Destination $localCopyPath -Force -ErrorAction Stop
+                Write-BuildLog "INFO" "✓ File copied to: $localCopyPath"
+              } catch {
+                Write-BuildLog "ERROR" "Failed to copy file: $($_.Exception.Message)"
+                exit 1
+              }
+
+            } else {
+              Write-BuildLog "ERROR" "PackageTmp folder not found"
+              exit 1
+            }
+            
+          } else {
+            Write-BuildLog "ERROR" "DLL '$targetDll' not found inside the ZIP"
+            exit 1
+          }
+          
+        } finally {
+          if (Test-Path $tempExtract) {
+            Remove-Item -Path $tempExtract -Recurse -Force
+            Write-BuildLog "INFO" "Extraction folder removed"
+          }
+          if (Test-Path $tempNewStructure) {
+            Remove-Item -Path $tempNewStructure -Recurse -Force
+            Write-BuildLog "INFO" "New structure folder removed"
+          }
+        }
+        
+      } else {
+        Write-BuildLog "ERROR" "No ZIP file found under $(build.artifactStagingDirectory)"
+        exit 1
+      }
+
+- task: S3Upload@1
+  displayName: 'Upload ZIP to S3'
+  retryCountOnTaskFailure: 3
+  inputs:
+    awsCredentials: 'AWS-Application-Build'
+    regionName: 'us-east-1'
+    bucketName: '$(s3Bucket)'
+    sourceFolder: '$(build.artifactStagingDirectory)'
+    globExpressions: '$(fileName)'
+    targetFolder: '$(s3UploadPath)'
+    filesAcl: 'private'
+
+- powershell: |
+    echo "========================================="
+    echo "Build completed successfully!"
+    echo "========================================="
+    echo "Application: $(currentApp)"
+    echo "Version: $(majorVersion)"
+    echo "Build Type: ${{ parameters.buildType }}"
+    echo "Artifact: $(fileName)"
+    echo "Size: $(zipSizeMB) MB"
+    echo "S3: s3://$(s3Bucket)/$(s3UploadPath)/$(fileName)"
+    echo "========================================="
+  displayName: 'Build Summary'

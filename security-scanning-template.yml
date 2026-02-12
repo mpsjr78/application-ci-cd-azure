@@ -1,0 +1,747 @@
+# security-scanning-template.yml
+# Template for security analysis (SAST, SCA, Secret Scanning)
+
+parameters:
+  - name: runSecurityScans
+    displayName: 'Run Security Scans'
+    type: boolean
+    default: true
+  
+  - name: failOnCritical
+    displayName: 'Fail Build on Critical Vulnerabilities'
+    type: boolean
+    default: false
+
+jobs:
+- job: SecurityScanning
+  displayName: 'Security Scanning'
+  condition: eq('${{ parameters.runSecurityScans }}', 'true')
+  
+  pool:
+    name: 'Agent-01'
+    demands:
+     - Agent.Name -equals Agent-01
+
+  variables:
+    - group: Windows Self-Hosted Agent Variables
+  
+  steps:
+  # ========================================
+  # SAST - DevSkim Analysis
+  # ========================================
+  - task: PowerShell@2
+    displayName: 'SAST - DevSkim Code Analysis'
+    inputs:
+      targetType: 'inline'
+      script: |
+        function Write-SecurityLog {
+            param($Level, $Message)
+            $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+            Write-Host "[$timestamp] [$Level] $Message"
+        }
+        
+        Write-SecurityLog "INFO" "========================================="
+        Write-SecurityLog "INFO" "Starting SAST with DevSkim"
+        Write-SecurityLog "INFO" "========================================="
+        
+        $devskimPath = "C:\Tools\DevSkim\devskim.exe"
+        $outputDir = "$env:BUILD_ARTIFACTSTAGINGDIRECTORY\security-reports"
+        
+        # Create output directory
+        if (-not (Test-Path $outputDir)) {
+            New-Item -Path $outputDir -ItemType Directory -Force | Out-Null
+        }
+        
+        # Validate DevSkim exists
+        if (-not (Test-Path $devskimPath)) {
+            Write-SecurityLog "ERROR" "DevSkim not found at: $devskimPath"
+            exit 1
+        }
+        
+        Write-SecurityLog "INFO" "Scan directory:   $env:BUILD_SOURCESDIRECTORY"
+        Write-SecurityLog "INFO" "Output directory: $outputDir"
+        
+        # Run DevSkim
+        try {
+            & $devskimPath analyze `
+                -I "$env:BUILD_SOURCESDIRECTORY" `
+                --ignore-globs "**/bin/**,**/obj/**,**/.git/**,**/packages/**,**/node_modules/**,**/dist/**,**/out/**,**/.vs/**" `
+                --include-globs "**/*.cs,**/*.vb,**/*.js,**/*.ts,**/*.tsx,**/*.jsx,**/*.config,**/*.xml,**/*.json,**/*.ps1" `
+                -f sarif `
+                -O "$outputDir\devskim-results.sarif"
+            
+            $exitCode = $LASTEXITCODE
+            
+            if ($exitCode -eq 0) {
+                Write-SecurityLog "INFO" "✓ DevSkim: No issues found"
+            } elseif ($exitCode -eq 1) {
+                Write-SecurityLog "WARNING" "⚠ DevSkim: Issues found in the codebase"
+                
+                # If failOnCritical is enabled, check for critical severity
+                if ('${{ parameters.failOnCritical }}' -eq 'true') {
+                    Write-SecurityLog "INFO" "Evaluating issue severity..."
+                    
+                    $sarifPath = "$outputDir\devskim-results.sarif"
+                    if (Test-Path $sarifPath) {
+                        $sarif = Get-Content $sarifPath -Raw | ConvertFrom-Json
+                        $criticalIssues = $sarif.runs[0].results | Where-Object { 
+                            $_.level -eq "error" -or $_.properties.severity -eq "Critical" 
+                        }
+                        
+                        if ($criticalIssues.Count -gt 0) {
+                            Write-SecurityLog "ERROR" "❌ $($criticalIssues.Count) CRITICAL issue(s) found!"
+                            exit 1
+                        }
+                    }
+                }
+            } else {
+                Write-SecurityLog "ERROR" "Failed to run DevSkim (exit code: $exitCode)"
+                exit $exitCode
+            }
+        } catch {
+            Write-SecurityLog "ERROR" "Exception while running DevSkim: $($_.Exception.Message)"
+            exit 1
+        }
+        
+        Write-SecurityLog "INFO" "========================================="
+        Write-SecurityLog "INFO" "SAST completed"
+        Write-SecurityLog "INFO" "========================================="
+    continueOnError: true
+
+  # ========================================
+  # Secret Scanning - Gitleaks
+  # ========================================
+  - task: PowerShell@2
+    displayName: 'Secret Scanning - Gitleaks'
+    inputs:
+      targetType: 'inline'
+      script: |
+        function Write-SecurityLog {
+            param($Level, $Message)
+            $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+            Write-Host "[$timestamp] [$Level] $Message"
+        }
+        
+        Write-SecurityLog "INFO" "========================================="
+        Write-SecurityLog "INFO" "Starting secret scanning with Gitleaks"
+        Write-SecurityLog "INFO" "========================================="
+        
+        $gitleaksVersion = "8.21.2"
+        $toolPath = "C:\Tools\gitleaks"
+        $gitleaksExe = "$toolPath\gitleaks.exe"
+        $outputDir = "$env:BUILD_ARTIFACTSTAGINGDIRECTORY\security-reports"
+        
+        # Create output directory if needed
+        if (-not (Test-Path $outputDir)) {
+            New-Item -Path $outputDir -ItemType Directory -Force | Out-Null
+        }
+        
+        # If Gitleaks is missing, install it
+        if (-not (Test-Path $gitleaksExe)) {
+            Write-SecurityLog "INFO" "Gitleaks not found. Installing version $gitleaksVersion..."
+            
+            if (-not (Test-Path $toolPath)) {
+                New-Item -ItemType Directory -Path $toolPath -Force | Out-Null
+            }
+            
+            $gitleaksUrl = "https://github.com/gitleaks/gitleaks/releases/download/v$gitleaksVersion/gitleaks_${gitleaksVersion}_windows_x64.zip"
+            $zipPath = "$toolPath\gitleaks.zip"
+            
+            try {
+                Invoke-WebRequest -Uri $gitleaksUrl -OutFile $zipPath -UseBasicParsing
+                Expand-Archive -Path $zipPath -DestinationPath $toolPath -Force
+                Remove-Item $zipPath -Force
+                Write-SecurityLog "INFO" "✓ Gitleaks installed successfully"
+            } catch {
+                Write-SecurityLog "ERROR" "Failed to install Gitleaks: $($_.Exception.Message)"
+                exit 1
+            }
+        }
+        
+        # Run Gitleaks
+        Write-SecurityLog "INFO" "Running secrets scan..."
+        
+        try {
+            & $gitleaksExe detect `
+                --source "$env:BUILD_SOURCESDIRECTORY" `
+                --report-path "$outputDir\gitleaks-report.json" `
+                --report-format json `
+                --no-git `
+                --verbose
+            
+            $exitCode = $LASTEXITCODE
+            
+            if ($exitCode -eq 0) {
+                Write-SecurityLog "INFO" "✓ No secrets detected"
+            } else {
+                Write-SecurityLog "ERROR" "❌ SECRETS DETECTED IN THE CODEBASE!"
+                Write-SecurityLog "ERROR" "Review the report at: $outputDir\gitleaks-report.json"
+                
+                # Print a summary of findings
+                if (Test-Path "$outputDir\gitleaks-report.json") {
+                    $report = Get-Content "$outputDir\gitleaks-report.json" -Raw | ConvertFrom-Json
+                    Write-SecurityLog "ERROR" "Total secrets found: $($report.Count)"
+                }
+                
+                # NOTE: Keep current behavior (do not fail the pipeline here)
+                exit 0
+            }
+        } catch {
+            Write-SecurityLog "ERROR" "Exception while running Gitleaks: $($_.Exception.Message)"
+            exit 1
+        }
+        
+        Write-SecurityLog "INFO" "========================================="
+        Write-SecurityLog "INFO" "Secret scanning completed"
+        Write-SecurityLog "INFO" "========================================="
+
+  # ========================================
+  # SCA Prep - Install NPM Dependencies
+  # ========================================
+  - task: PowerShell@2
+    displayName: 'SCA - Prepare NPM Dependencies'
+    inputs:
+      targetType: 'inline'
+      script: |
+        function Write-SecurityLog {
+            param($Level, $Message)
+            $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+            Write-Host "[$timestamp] [$Level] $Message"
+        }
+        
+        function Install-NpmDeps {
+            param ([string]$directory)
+            
+            Push-Location $directory
+            
+            if (-not (Test-Path "package.json")) {
+                Write-SecurityLog "WARNING" "package.json not found under: $directory"
+                Pop-Location
+                return
+            }
+            
+            Write-SecurityLog "INFO" "Installing dependencies in: $directory"
+            
+            try {
+                if (Test-Path "package-lock.json") {
+                    npm ci --no-fund --no-audit --prefer-offline 2>&1 | Out-Null
+                } else {
+                    npm install --no-fund --no-audit --prefer-offline 2>&1 | Out-Null
+                }
+                
+                Write-SecurityLog "INFO" "✓ Dependencies installed"
+            } catch {
+                Write-SecurityLog "WARNING" "Failed to install dependencies: $($_.Exception.Message)"
+            }
+            
+            Pop-Location
+        }
+        
+        Write-SecurityLog "INFO" "========================================="
+        Write-SecurityLog "INFO" "Preparing dependencies for SCA"
+        Write-SecurityLog "INFO" "========================================="
+        
+        # Validate Node.js
+        if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+            Write-SecurityLog "ERROR" "Node.js not found in PATH"
+            exit 1
+        }
+        
+        if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+            Write-SecurityLog "ERROR" "NPM not found in PATH"
+            exit 1
+        }
+        
+        $nodeVersion = node --version
+        $npmVersion = npm --version
+        Write-SecurityLog "INFO" "Node.js: $nodeVersion | NPM: $npmVersion"
+        
+        # Find and install all NPM dependencies
+        $packageJsonFiles = Get-ChildItem -Path "$env:BUILD_SOURCESDIRECTORY" -Recurse -Filter "package.json" | 
+            Where-Object { $_.FullName -notlike "*node_modules*" -and $_.FullName -notlike "*bin*" -and $_.FullName -notlike "*obj*" }
+        
+        Write-SecurityLog "INFO" "Found $($packageJsonFiles.Count) package.json file(s)"
+        
+        foreach ($packageJson in $packageJsonFiles) {
+            Install-NpmDeps $packageJson.DirectoryName
+        }
+        
+        Write-SecurityLog "INFO" "========================================="
+        Write-SecurityLog "INFO" "Dependency preparation completed"
+        Write-SecurityLog "INFO" "========================================="
+    continueOnError: true
+
+  # ========================================
+  # SCA - Dependency-Check (Bootstrap + NVD Update + Scan)
+  # (with secret variables)
+  #
+  # Expected secrets (Library/Variable group):
+  # - NVD_API_KEY
+  # - DC_DB_PASSWORD
+  #
+  # Optional (if you want to parameterize):
+  # - DC_DB_USER (default dc_user)
+  # - DC_DB_NAME (default dependencycheck)
+  # - DC_DB_HOST (default localhost)
+  # - DC_DB_PORT (default 5432)
+  # ========================================
+  
+  # ----------------------------------------
+  # Bootstrap: install/update DC and export DC_PATH for subsequent tasks
+  # ----------------------------------------
+  - task: PowerShell@2
+    name: dcBootstrap
+    displayName: 'SCA - Dependency-Check Bootstrap'
+    inputs:
+      targetType: 'inline'
+      script: |
+        function Write-SecurityLog {
+            param($Level, $Message)
+            $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+            Write-Host "[$timestamp] [$Level] $Message"
+        }
+  
+        function Ensure-DependencyCheckSelfHosted {
+            param(
+                [string]$BaseDir = "C:\Tools\dependency-check",
+                [switch]$Force
+            )
+  
+            New-Item -ItemType Directory -Path $BaseDir -Force | Out-Null
+  
+            $currentUrl = "https://dependency-check.github.io/DependencyCheck/current.txt"
+            $latest = (Invoke-RestMethod -Uri $currentUrl -UseBasicParsing).Trim()
+  
+            $versionDir = Join-Path $BaseDir $latest
+            $targetDcRoot = Join-Path $versionDir "dependency-check"
+            $dcBat = Join-Path $targetDcRoot "bin\dependency-check.bat"
+  
+            if (-not $Force -and (Test-Path $dcBat)) {
+                Write-SecurityLog "INFO" "Dependency-Check already installed (version $latest)"
+            } else {
+                Write-SecurityLog "INFO" "Installing/updating Dependency-Check to $latest"
+  
+                $zipUrl = "https://github.com/dependency-check/DependencyCheck/releases/download/v$latest/dependency-check-$latest-release.zip"
+                $zipPath = Join-Path $env:AGENT_TEMPDIRECTORY "dependency-check-$latest.zip"
+                $extractPath = Join-Path $env:AGENT_TEMPDIRECTORY "dependency-check-extract-$latest"
+  
+                # Previous cleanup (best effort)
+                if (Test-Path $extractPath) { Remove-Item $extractPath -Recurse -Force -ErrorAction SilentlyContinue }
+                if (Test-Path $zipPath) { Remove-Item $zipPath -Force -ErrorAction SilentlyContinue }
+  
+                New-Item -ItemType Directory -Path $extractPath -Force | Out-Null
+  
+                Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+                Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
+  
+                $src = Join-Path $extractPath "dependency-check"
+                if (-not (Test-Path $src)) { throw "Unexpected zip structure. Could not find '$src'." }
+  
+                # Ensure target is empty
+                if (Test-Path $versionDir) { Remove-Item $versionDir -Recurse -Force -ErrorAction SilentlyContinue }
+                New-Item -ItemType Directory -Path $versionDir -Force | Out-Null
+  
+                # COPY is more resilient than MOVE on Windows/AV
+                Copy-Item -Path $src -Destination $targetDcRoot -Recurse -Force
+  
+                if (-not (Test-Path $dcBat)) { throw "dependency-check.bat not found after install: $dcBat" }
+  
+                # Cleanup (best effort)
+                Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+                Remove-Item $extractPath -Recurse -Force -ErrorAction SilentlyContinue
+            }
+  
+            # Stable path: C:\Tools\dependency-check\current (junction)
+            $currentDir = Join-Path $BaseDir "current"
+  
+            # For junctions, rmdir is more reliable than Remove-Item
+            if (Test-Path $currentDir) {
+                cmd /c "rmdir `"$currentDir`"" | Out-Null
+            }
+  
+            cmd /c "mklink /J `"$currentDir`" `"$targetDcRoot`"" | Out-Null
+  
+            $currentBat = Join-Path $currentDir "bin\dependency-check.bat"
+            if (-not (Test-Path $currentBat)) { throw "DC current path not found: $currentBat" }
+  
+            return $currentBat
+        }
+  
+        Write-SecurityLog "INFO" "========================================="
+        Write-SecurityLog "INFO" "Dependency-Check Bootstrap"
+        Write-SecurityLog "INFO" "========================================="
+  
+        $dcPath = Ensure-DependencyCheckSelfHosted
+        Write-SecurityLog "INFO" "DC_PATH (current) = $dcPath"
+        & $dcPath --version
+  
+        # Export variable (optional; you can reference the fixed current path later)
+        Write-Host "##vso[task.setvariable variable=DC_PATH;isOutput=true]$dcPath"
+        Write-SecurityLog "INFO" "========================================="
+  
+  # ----------------------------------------
+  # Update NVD Database (local Postgres)
+  # ----------------------------------------
+  - task: PowerShell@2
+    displayName: 'SCA - Update NVD Database'
+    env:
+      NVD_API_KEY: $(NVD_API_KEY)
+      DC_DB_PASSWORD: $(DC_DB_PASSWORD)
+      DC_DB_HOST: $(DC_DB_HOST)
+      DC_DB_PORT: $(DC_DB_PORT)
+      DC_DB_NAME: $(DC_DB_NAME)
+      DC_DB_USER: $(DC_DB_USER)
+    inputs:
+      targetType: 'inline'
+      script: |
+        function Write-SecurityLog {
+            param($Level, $Message)
+            $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+            Write-Host "[$timestamp] [$Level] $Message"
+        }
+  
+        Write-SecurityLog "INFO" "========================================="
+        Write-SecurityLog "INFO" "Updating NVD database"
+        Write-SecurityLog "INFO" "========================================="
+
+        $ErrorActionPreference = "Continue"
+        $PSNativeCommandUseErrorActionPreference = $false
+        $ProgressPreference = "SilentlyContinue"
+  
+        # Java
+        Remove-Item Env:_JAVA_OPTIONS -ErrorAction SilentlyContinue
+        Remove-Item Env:JAVA_TOOL_OPTIONS -ErrorAction SilentlyContinue
+        $env:JAVA_TOOL_OPTIONS = "-Xmx6144m -Dorg.apache.lucene.store.MMapDirectory.enableMemorySegments=false"
+  
+        $DC_PATH = "C:\Tools\dependency-check\current\bin\dependency-check.bat"
+        if (-not (Test-Path $DC_PATH)) { throw "Dependency-Check not found at $DC_PATH" }
+
+        Write-SecurityLog "INFO" "DC bat: $DC_PATH"
+        Write-SecurityLog "INFO" "DC version:"
+        & $DC_PATH --version
+
+        # DB params (with defaults)
+        $dbHost = $env:DC_DB_HOST  ; if ([string]::IsNullOrWhiteSpace($dbHost)) { $dbHost = "localhost" }
+        $dbPort = $env:DC_DB_PORT  ; if ([string]::IsNullOrWhiteSpace($dbPort)) { $dbPort = "5432" }
+        $dbName = $env:DC_DB_NAME  ; if ([string]::IsNullOrWhiteSpace($dbName)) { $dbName = "dependencycheck" }
+        $dbUser = $env:DC_DB_USER  ; if ([string]::IsNullOrWhiteSpace($dbUser)) { $dbUser = "dc_user" }
+
+        $nvdKey = $env:NVD_API_KEY
+        $dbPass = $env:DC_DB_PASSWORD
+
+        if ([string]::IsNullOrWhiteSpace($nvdKey)) { throw "NVD_API_KEY is not set (variable group not loaded?)" }
+        if ([string]::IsNullOrWhiteSpace($dbPass)) { throw "DC_DB_PASSWORD is not set (secret not loaded?)" }
+
+        # ----------------------------------------
+        # JDBC Driver (PostgreSQL): ensure it exists and copy it into the current DC lib folder
+        # ----------------------------------------
+        $pgVersion = "42.7.5"
+        $toolsDir = "C:\Tools\jdbc"
+        $driverJarWin = Join-Path $toolsDir "postgresql-$pgVersion.jar"
+
+        if (-not (Test-Path $toolsDir)) {
+          New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
+        }
+
+        if (-not (Test-Path $driverJarWin)) {
+            Write-SecurityLog "INFO" "Downloading PostgreSQL JDBC driver $pgVersion..."
+            $jarUrl = "https://repo1.maven.org/maven2/org/postgresql/postgresql/$pgVersion/postgresql-$pgVersion.jar"
+            Invoke-WebRequest -Uri $jarUrl -OutFile $driverJarWin -UseBasicParsing
+        }
+
+        # Copy into Dependency-Check current lib (ensures classpath)
+        $dcRoot = Split-Path (Split-Path $DC_PATH -Parent) -Parent  # ...\current
+        $dcLib  = Join-Path $dcRoot "lib"
+
+        if (-not (Test-Path $dcLib)) {
+            throw "Dependency-Check lib folder not found: $dcLib"
+        }
+
+        Copy-Item -Path $driverJarWin -Destination (Join-Path $dcLib "postgresql-$pgVersion.jar") -Force
+        Write-SecurityLog "INFO" "JDBC driver OK: $driverJarWin (copied to $dcLib)"
+
+        # CLI expects forward slashes
+        $driverJarCli = ($driverJarWin -replace "\\", "/")
+  
+        # Run update
+        try {
+            & "$DC_PATH" `
+                --nvdApiKey "$nvdKey" `
+                --updateonly `
+                --connectionString "jdbc:postgresql://$dbHost`:$dbPort/$dbName" `
+                --dbUser "$dbUser" `
+                --dbPassword "$dbPass" `
+                --dbDriverName "org.postgresql.Driver" `
+                --dbDriverPath "$driverJarCli"
+  
+            if ($LASTEXITCODE -ne 0) {
+                Write-SecurityLog "WARNING" "Update returned exit code: $LASTEXITCODE"
+                Write-SecurityLog "INFO" "Continuing with the existing database..."
+            } else {
+                Write-SecurityLog "INFO" "✓ Database updated successfully"
+            }
+  
+            Start-Sleep -Seconds 10
+        } catch {
+            Write-SecurityLog "WARNING" "Exception during update: $($_.Exception.Message)"
+            Write-SecurityLog "INFO" "Continuing with the existing database..."
+        }
+  
+        Write-SecurityLog "INFO" "========================================="
+  
+  # ----------------------------------------
+  # Scan (local Postgres; no-update)
+  # ----------------------------------------
+  - task: PowerShell@2
+    displayName: 'SCA - Dependency-Check Analysis'
+    env:
+      NVD_API_KEY: $(NVD_API_KEY)
+      DC_DB_PASSWORD: $(DC_DB_PASSWORD)
+      DC_DB_HOST: $(DC_DB_HOST)
+      DC_DB_PORT: $(DC_DB_PORT)
+      DC_DB_NAME: $(DC_DB_NAME)
+      DC_DB_USER: $(DC_DB_USER)
+    inputs:
+      targetType: 'inline'
+      script: |
+        function Write-SecurityLog {
+            param($Level, $Message)
+            $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+            Write-Host "[$timestamp] [$Level] $Message"
+        }
+  
+        $ErrorActionPreference = "Continue"
+        $PSNativeCommandUseErrorActionPreference = $false
+        $ProgressPreference = "SilentlyContinue"
+  
+        Write-SecurityLog "INFO" "========================================="
+        Write-SecurityLog "INFO" "Starting SCA with Dependency-Check"
+        Write-SecurityLog "INFO" "========================================="
+  
+        # Java
+        Remove-Item Env:_JAVA_OPTIONS -ErrorAction SilentlyContinue
+        Remove-Item Env:JAVA_TOOL_OPTIONS -ErrorAction SilentlyContinue
+        $env:JAVA_TOOL_OPTIONS = "-Xmx6144m -Dorg.apache.lucene.store.MMapDirectory.enableMemorySegments=false"
+  
+        # Paths / Config
+        $PROJECT_NAME = "Application-Apps"
+        $SOURCE_DIR   = $env:BUILD_SOURCESDIRECTORY
+        $OUTPUT_DIR   = "$env:BUILD_ARTIFACTSTAGINGDIRECTORY\security-reports\sca"
+        $LOG_FILE     = "D:\dependency-check.log"
+  
+        $DC_PATH = "C:\Tools\dependency-check\current\bin\dependency-check.bat"
+        if (-not (Test-Path $DC_PATH)) { throw "Dependency-Check not found at $DC_PATH" }
+  
+        if (-not (Test-Path $OUTPUT_DIR)) {
+            New-Item -Path $OUTPUT_DIR -ItemType Directory -Force | Out-Null
+        }
+  
+        # DB params + secrets
+        $dbHost = $env:DC_DB_HOST  ; if ([string]::IsNullOrWhiteSpace($dbHost)) { $dbHost = "localhost" }
+        $dbPort = $env:DC_DB_PORT  ; if ([string]::IsNullOrWhiteSpace($dbPort)) { $dbPort = "5432" }
+        $dbName = $env:DC_DB_NAME  ; if ([string]::IsNullOrWhiteSpace($dbName)) { $dbName = "dependencycheck" }
+        $dbUser = $env:DC_DB_USER  ; if ([string]::IsNullOrWhiteSpace($dbUser)) { $dbUser = "dc_user" }
+
+        $nvdKey = $env:NVD_API_KEY
+        $dbPass = $env:DC_DB_PASSWORD
+
+        if ([string]::IsNullOrWhiteSpace($nvdKey)) { throw "NVD_API_KEY is not set (variable group not loaded?)" }
+        if ([string]::IsNullOrWhiteSpace($dbPass)) { throw "DC_DB_PASSWORD is not set (secret not loaded?)" }
+  
+        Write-SecurityLog "INFO" "Project:    $PROJECT_NAME"
+        Write-SecurityLog "INFO" "Source:     $SOURCE_DIR"
+        Write-SecurityLog "INFO" "Output:     $OUTPUT_DIR"
+  
+        $pgVersion = "42.7.5"
+        $driverJarWin = "C:\Tools\jdbc\postgresql-$pgVersion.jar"
+        if (-not (Test-Path $driverJarWin)) { throw "JDBC driver not found: $driverJarWin" }
+
+        $driverJarCli = ($driverJarWin -replace "\\", "/")
+
+        # Copy into the current DC lib folder
+        $dcBin  = Split-Path $DC_PATH -Parent
+        $dcHome = Split-Path $dcBin -Parent
+        $dcLib  = Join-Path $dcHome "lib"
+
+        Write-SecurityLog "INFO" "DC home: $dcHome"
+        Write-SecurityLog "INFO" "DC lib:  $dcLib"
+
+        if (-not (Test-Path $dcLib)) { throw "Dependency-Check lib folder not found: $dcLib" }
+
+        Copy-Item -Path $driverJarWin -Destination (Join-Path $dcLib "postgresql-$pgVersion.jar") -Force
+        Write-SecurityLog "INFO" "JDBC driver copied into lib."
+  
+        # Run
+        Write-SecurityLog "INFO" "Running Dependency-Check..."
+  
+        $cmd = @(
+            "--nvdApiKey", "$nvdKey",
+            "--noupdate",
+            "--project", $PROJECT_NAME,
+            "--scan", $SOURCE_DIR,
+            "--exclude", "**\node_modules\**",
+            "--exclude", "**/node_modules/**",
+            "--exclude", "**/bin/**",
+            "--exclude", "**/obj/**",
+            "--exclude", "**/.vs/**",
+            "--exclude", "**/dist/**",
+            "--exclude", "**/out/**",
+            "--exclude", "**/packages/**",
+            "--format", "ALL",
+            "--log", $LOG_FILE,
+            "--out", $OUTPUT_DIR,
+            "--disableAssembly",
+            "--disableNodeAudit",
+            "--connectionString", "jdbc:postgresql://$dbHost`:$dbPort/$dbName",
+            "--dbUser", "$dbUser",
+            "--dbPassword", "$dbPass",
+            "--dbDriverName", "org.postgresql.Driver",
+            "--dbDriverPath", "$driverJarCli"
+        )
+  
+        & $DC_PATH @cmd
+  
+        $exitCode = $LASTEXITCODE
+        Write-SecurityLog "INFO" "Dependency-Check exit code: $exitCode"
+  
+        if ($exitCode -eq 0) {
+            Write-SecurityLog "INFO" "✓ Analysis completed"
+        } elseif ($exitCode -eq 14) {
+            Write-SecurityLog "WARNING" "⚠ Dependency-Check returned exit code 14 (EOFException)"
+            Write-SecurityLog "INFO" "Checking whether reports were generated..."
+            if (Test-Path "$OUTPUT_DIR\dependency-check-report.html") {
+                Write-SecurityLog "INFO" "✓ Reports generated successfully"
+                $exitCode = 0
+            }
+        } elseif ($exitCode -eq 11) {
+            Write-SecurityLog "ERROR" "❌ VULNERABILITIES FOUND!"
+  
+            if (Test-Path "$OUTPUT_DIR\dependency-check-report.json") {
+                try {
+                    $report = Get-Content "$OUTPUT_DIR\dependency-check-report.json" -Raw | ConvertFrom-Json
+                    $dependencies = $report.dependencies
+  
+                    $critical = ($dependencies | Where-Object { $_.vulnerabilities | Where-Object { $_.severity -eq "CRITICAL" } }).Count
+                    $high     = ($dependencies | Where-Object { $_.vulnerabilities | Where-Object { $_.severity -eq "HIGH" } }).Count
+                    $medium   = ($dependencies | Where-Object { $_.vulnerabilities | Where-Object { $_.severity -eq "MEDIUM" } }).Count
+  
+                    Write-SecurityLog "ERROR" "Critical: $critical | High: $high | Medium: $medium"
+  
+                    if ('${{ parameters.failOnCritical }}' -eq 'true' -and $critical -gt 0) {
+                        Write-SecurityLog "ERROR" "Build is configured to fail on critical vulnerabilities"
+                        exit 1
+                    }
+                } catch {
+                    Write-SecurityLog "WARNING" "Could not parse the JSON report"
+                }
+            }
+        } else {
+            Write-SecurityLog "ERROR" "Execution failed (exit code: $exitCode)"
+  
+            if (Test-Path $LOG_FILE) {
+                Write-SecurityLog "ERROR" "Last log lines:"
+                Get-Content $LOG_FILE -Tail 20 | ForEach-Object { Write-Host "  $_" }
+            }
+  
+            exit $exitCode
+        }
+  
+        Write-SecurityLog "INFO" "========================================="
+        Write-SecurityLog "INFO" "SCA completed"
+        Write-SecurityLog "INFO" "========================================="
+
+        exit $exitCode
+
+    continueOnError: true
+
+  # ========================================
+  # Publish Security Reports
+  # ========================================
+  - task: PublishBuildArtifacts@1
+    displayName: 'Publish Security Reports'
+    condition: always()
+    inputs:
+      PathtoPublish: '$(Build.ArtifactStagingDirectory)\security-reports'
+      ArtifactName: 'SecurityReports'
+      publishLocation: 'Container'
+
+  # ========================================
+  # Generate Security Summary
+  # ========================================
+  - task: PowerShell@2
+    displayName: 'Generate Security Summary'
+    condition: always()
+    inputs:
+      targetType: 'inline'
+      script: |
+        function Write-SecurityLog {
+            param($Level, $Message)
+            $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+            Write-Host "[$timestamp] [$Level] $Message"
+        }
+        
+        Write-SecurityLog "INFO" "========================================="
+        Write-SecurityLog "INFO" "SECURITY SUMMARY"
+        Write-SecurityLog "INFO" "========================================="
+        
+        $reportsDir = "$env:BUILD_ARTIFACTSTAGINGDIRECTORY\security-reports"
+        
+        # DevSkim summary (SAST)
+        $devskimReport = "$reportsDir\devskim-results.sarif"
+        if (Test-Path $devskimReport) {
+            try {
+                $sarif = Get-Content $devskimReport -Raw | ConvertFrom-Json
+                $issues = $sarif.runs[0].results.Count
+                Write-SecurityLog "INFO" "SAST (DevSkim): $issues issue(s) found"
+            } catch {
+                Write-SecurityLog "WARNING" "Could not read the DevSkim report"
+            }
+        }
+        
+        # Gitleaks summary (Secrets)
+        $gitleaksReport = "$reportsDir\gitleaks-report.json"
+        if (Test-Path $gitleaksReport) {
+            try {
+                $secrets = Get-Content $gitleaksReport -Raw | ConvertFrom-Json
+                Write-SecurityLog "INFO" "Secret Scanning: $($secrets.Count) secret(s) detected"
+            } catch {
+                Write-SecurityLog "INFO" "Secret Scanning: No secrets detected"
+            }
+        }
+        
+        # Dependency-Check summary (SCA)
+        $dcReport = "$reportsDir\sca\dependency-check-report.json"
+        if (Test-Path $dcReport) {
+            try {
+                $report = Get-Content $dcReport -Raw | ConvertFrom-Json
+                $dependencies = $report.dependencies
+                
+                $critical = ($dependencies | Where-Object { 
+                    $_.vulnerabilities | Where-Object { $_.severity -eq "CRITICAL" } 
+                }).Count
+                
+                $high = ($dependencies | Where-Object { 
+                    $_.vulnerabilities | Where-Object { $_.severity -eq "HIGH" } 
+                }).Count
+                
+                $medium = ($dependencies | Where-Object { 
+                    $_.vulnerabilities | Where-Object { $_.severity -eq "MEDIUM" } 
+                }).Count
+                
+                $low = ($dependencies | Where-Object { 
+                    $_.vulnerabilities | Where-Object { $_.severity -eq "LOW" } 
+                }).Count
+                
+                Write-SecurityLog "INFO" "SCA (Dependency-Check):"
+                Write-SecurityLog "INFO" "  - Critical: $critical"
+                Write-SecurityLog "INFO" "  - High:     $high"
+                Write-SecurityLog "INFO" "  - Medium:   $medium"
+                Write-SecurityLog "INFO" "  - Low:      $low"
+            } catch {
+                Write-SecurityLog "WARNING" "Could not read the Dependency-Check report"
+            }
+        }
+        
+        Write-SecurityLog "INFO" "========================================="
+        Write-SecurityLog "INFO" "Reports available under: SecurityReports"
+        Write-SecurityLog "INFO" "========================================="
